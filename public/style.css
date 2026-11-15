@@ -147,13 +147,26 @@ textarea:focus-visible, [tabindex]:focus-visible {
     justify-content: space-between;
     gap: var(--sp-4);
     padding: 0 var(--sp-5);
-    background: rgba(10, 11, 13, .92);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: var(--ink-2);
     border-bottom: 1px solid var(--line);
     position: sticky;
     top: 0;
     z-index: 300;
+}
+
+/* Avoid continuous compositor work while the console is open beside a game. */
+.performance-lite *,
+.performance-lite *::before,
+.performance-lite *::after {
+    animation: none !important;
+}
+
+.performance-lite .topbar,
+.performance-lite .scrim,
+.performance-lite .modal-layer,
+.performance-lite .fault-overlay {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
 }
 
 .topbar__brand { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }

@@ -200,6 +200,14 @@ function debounce(fn, ms) {
     return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
+// Keep the console from competing with a game on low-power devices.
+function enablePerformanceMode() {
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const lowPower = navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4;
+    const limitedMemory = navigator.deviceMemory && navigator.deviceMemory <= 4;
+    if (connection?.saveData || lowPower || limitedMemory) document.body.classList.add('performance-lite');
+}
+
 function formatUtcFull(iso) {
     if (!iso) return '—';
     return iso.replace('T', ' ').slice(0, 19) + ' UTC';
@@ -451,7 +459,7 @@ const OfflineQueue = {
             const id = path.split('/').pop();
             S.events = S.events.filter(e => e.id !== id);
         }
-        if (document.getElementById('view-dashboard')?.classList.contains('is-active')) Dashboard.render();
+        if (document.getElementById('view-dashboard')?.classList.contains('is-active')) Dashboard.scheduleRender();
     },
 
     _optimisticResult(method, path, body) {
@@ -1035,12 +1043,15 @@ const StatusStrip = {
 
         const alarmVal = alarmEv ? (extractQuoted(alarmEv.status) || 'None') : 'None';
         const threatVal = threatEv ? (extractQuoted(threatEv.status) || 'Low') : 'Low';
-        const cdcVal = cdcEv ? cdcEv.status : 'Unknown';
+        const cdcVal = cdcEv ? cdcEv.status : 'Off';
 
         S.w.currentAlarmLevel = alarmVal;
         S.w.currentThreatLevel = threatVal;
         S.w.currentCDCAlert = cdcVal;
 
+        syncSeg('live-alarm', alarmVal);
+        syncSeg('live-threat', threatVal);
+        syncSeg('live-cdc', cdcVal);
         this.update('alarm', alarmVal);
         this.update('threat', threatVal);
         this.update('cdc', cdcVal);
@@ -1534,6 +1545,16 @@ const CrossTest = {
    DASHBOARD
    ═══════════════════════════════════════════════════════════════════════ */
 const Dashboard = {
+    _renderTimer: null,
+
+    scheduleRender() {
+        if (this._renderTimer) return;
+        this._renderTimer = setTimeout(() => {
+            this._renderTimer = null;
+            this.render();
+        }, 50);
+    },
+
     computeStats() {
         const total = S.logs.length;
         const success = total ? Math.round((S.logs.filter(l => l.finalStatus === 'Success').length / total) * 100) : 0;
@@ -2024,10 +2045,14 @@ const Admin = {
 const FacilitySession = {
     _collapsedKey: 'ssrp_collapsed_sessions',
     list: [],
+    loaded: false,
 
-    async load() {
-        try { this.list = await Api.listLogSessions(); }
-        catch { this.list = []; }
+    async load(force = false) {
+        if (this.loaded && !force) return this.list;
+        try {
+            this.list = await Api.listLogSessions();
+            this.loaded = true;
+        } catch { /* keep cached sessions available during transient failures */ }
         return this.list;
     },
 
@@ -2050,6 +2075,7 @@ const FacilitySession = {
         if (!ok) return;
         try {
             await Api.createLogSession();
+            this.loaded = false;
             Toast.show('New facility session started', 'success');
             Drawer.close();
             await Views.showDashboard();
@@ -2651,13 +2677,13 @@ const RealtimeFeed = {
 
     _onScheduleDue({ schedule }) {
         Toast.show(`⏰ Scheduled test due: SCP-${schedule.scp} — draft log created`, 'info');
-        if (document.getElementById('view-dashboard')?.classList.contains('is-active')) loadAll().then(() => Dashboard.render());
+        if (document.getElementById('view-dashboard')?.classList.contains('is-active')) loadAll().then(() => Dashboard.scheduleRender());
     },
 
     _onLogSessionCreated(session) {
         if (session._origin !== CLIENT_ID) Toast.show(`New facility session started: ${session.label}`, 'info');
         if (document.getElementById('view-dashboard')?.classList.contains('is-active')) {
-            loadAll().then(() => { StatusStrip.syncAll(); Dashboard.render(); });
+            FacilitySession.load(true).then(() => loadAll()).then(() => { StatusStrip.syncAll(); Dashboard.scheduleRender(); });
         }
     },
 
@@ -2683,7 +2709,7 @@ const RealtimeFeed = {
         if (!this._isSelf(log)) {
             Toast.show(isNew ? `New test log received: SCP-${log.scp}` : `Test log updated: SCP-${log.scp}`, 'info');
         }
-        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.render();
+        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
         if (S.currentId === log.id && document.getElementById('view-detail').classList.contains('is-active')) Detail.render(log);
     },
 
@@ -2692,18 +2718,20 @@ const RealtimeFeed = {
         if (_origin !== CLIENT_ID && document.getElementById('view-dashboard').classList.contains('is-active')) {
             Toast.show('A test log was removed by another session', 'info');
         }
-        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.render();
+        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
     },
 
     _onEventCreated(ev) {
         if (!S.events.some(e => e.id === ev.id)) S.events.unshift(ev);
+        StatusStrip.syncAll();
         if (!this._isSelf(ev)) Toast.show(`Facility event received: ${ev.type}`, 'info');
-        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.render();
+        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
     },
 
     _onEventDeleted({ id }) {
         S.events = S.events.filter(e => e.id !== id);
-        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.render();
+        StatusStrip.syncAll();
+        if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
     }
 };
 
@@ -2925,7 +2953,8 @@ const Views = {
     async showDashboard() {
         Timer.reset();
         Drawer.close();
-        try { await loadAll(); } catch { Toast.show(I18n.t('toasts.server_error'), 'error'); }
+        try { await Promise.all([loadAll(), FacilitySession.load(true)]); }
+        catch { Toast.show(I18n.t('toasts.server_error'), 'error'); }
         applySettings();
         StatusStrip.syncAll();
         Dashboard.render();
@@ -3277,6 +3306,7 @@ function wireStaticListeners() {
 (async () => {
     console.log('SSRP: booting…');
     try {
+        enablePerformanceMode();
         await I18n.init();
         wireStaticListeners();
         StatusStrip.startClock();

@@ -1,1 +1,13 @@
-[]
+[
+  {
+    "tokenHash": "9eaf5cbbbbf7147d8c51d5f199a14736d670a96d8d20a40eb044134b9280f348",
+    "userId": "1b4e77da-e00a-41c4-be63-5d474701151f",
+    "username": "admin",
+    "name": "System Administrator",
+    "roleCode": "ADMIN",
+    "roleName": "The Administrator",
+    "clearance": 6,
+    "label": "Stream Deck",
+    "createdAt": "2026-11-13T12:21:22.194Z"
+  }
+]

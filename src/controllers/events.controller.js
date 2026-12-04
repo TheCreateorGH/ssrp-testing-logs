@@ -2,7 +2,17 @@ const { v4: uuidv4 } = require('uuid');
 const { readAllEvents, saveEvent, deleteEventFile } = require('../services/event.service');
 const permissionService = require('../services/permission.service');
 const { getActiveSessionId } = require('../services/logsession.service');
+const syncService = require('../services/sync.service');
+const { clearOverrides } = require('../services/containment.service');
 const hub = require('../realtime/hub');
+
+function actor(req) {
+    return {
+        userId: req.session.userId,
+        name: req.session.name,
+        roleCode: req.session.roleCode
+    };
+}
 
 /** Facility-event type -> the granular action required to log it.
  *  Event types with no entry here (e.g. plain manual entries, if ever
@@ -37,17 +47,53 @@ async function createEvent(req, res) {
     const now = new Date().toISOString();
     const sessionId = req.body.sessionId || await getActiveSessionId();
     const event = { ...req.body, id, createdAt: now, updatedAt: now, sessionId, loggedBy: req.session.name, loggedByRole: req.session.roleCode };
-    await saveEvent(event);
-    await hub.broadcast('event:created', event, req.headers['x-client-id']);
-    res.status(201).json(event);
+    const committed = await syncService.commitChange({
+        resource: 'event',
+        operation: 'create',
+        id,
+        actor: actor(req),
+        originClientId: req.headers['x-client-id']
+    }, async revision => {
+        event.revision = revision;
+        return saveEvent(event);
+    });
+    const saved = committed.result;
+    if (['BREACH', 'BREACH_END', 'CDC_RIOT'].includes(saved.type) && saved.scp) {
+        for (const { scp } of await clearOverrides([saved.scp])) {
+            await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+        }
+    }
+    await hub.broadcast('event:created', { ...saved, _revision: committed.change.revision }, req.headers['x-client-id']);
+    res.status(201).json(saved);
 }
 
 async function removeEvent(req, res) {
-    if (!await deleteEventFile(req.params.id)) {
+    const existing = (await readAllEvents()).find(event => event.id === req.params.id);
+    if (!existing) {
         return res.status(404).json({ error: 'Not found' });
     }
-    await hub.broadcast('event:deleted', { id: req.params.id }, req.headers['x-client-id']);
-    res.json({ deleted: true });
+    const committed = await syncService.commitChange({
+        resource: 'event',
+        operation: 'delete',
+        id: req.params.id,
+        before: existing,
+        actor: actor(req),
+        originClientId: req.headers['x-client-id']
+    }, async () => {
+        if (!await deleteEventFile(req.params.id)) {
+            const error = new Error('Not found');
+            error.status = 404;
+            throw error;
+        }
+        return null;
+    });
+    if (['BREACH', 'BREACH_END', 'CDC_RIOT'].includes(existing.type) && existing.scp) {
+        for (const { scp } of await clearOverrides([existing.scp])) {
+            await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+        }
+    }
+    await hub.broadcast('event:deleted', { id: req.params.id, _revision: committed.change.revision }, req.headers['x-client-id']);
+    res.json({ deleted: true, revision: committed.change.revision });
 }
 
 module.exports = { listEvents, createEvent, removeEvent };

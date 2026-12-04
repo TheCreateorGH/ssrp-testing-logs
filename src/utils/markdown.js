@@ -52,6 +52,7 @@ function logToMarkdown(log, scps) {
         ethicsObserver: log.ethicsObserver,
         createdAt: log.createdAt,
         updatedAt: log.updatedAt,
+        revision: log.revision,
         finalStatus: log.finalStatus,
         finalSubStatus: log.finalSubStatus || '',
         survivalRate: survival,

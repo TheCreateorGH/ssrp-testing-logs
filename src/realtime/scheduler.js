@@ -2,6 +2,8 @@ const { pullDue } = require('../services/schedule.service');
 const { readSCPs } = require('../services/scp.service');
 const { saveLog } = require('../services/log.service');
 const { normalizeLog } = require('../utils/normalize');
+const syncService = require('../services/sync.service');
+const { clearOverrides } = require('../services/containment.service');
 const hub = require('./hub');
 
 const POLL_MS = 30000;
@@ -28,8 +30,19 @@ async function tick() {
             updatedAt: now
         });
         try {
-            await saveLog(draftLog, scps);
-            await hub.broadcast('log:upsert', draftLog, null);
+            const committed = await syncService.commitChange({
+                resource: 'log',
+                operation: 'scheduled-create',
+                id: draftLog.id,
+                actor: { name: 'SYSTEM', roleCode: 'SYSTEM' }
+            }, async revision => {
+                draftLog.revision = revision;
+                return saveLog(draftLog, scps);
+            });
+            for (const { scp } of await clearOverrides([committed.result.scp, ...(committed.result.crossScps || [])])) {
+                await hub.broadcast('containment:override', { scp, status: null, cleared: true }, null);
+            }
+            await hub.broadcast('log:upsert', { ...committed.result, _revision: committed.change.revision }, null);
             await hub.broadcast('schedule:due', { schedule, logId: draftLog.id }, null);
         } catch (err) {
             console.error('Scheduler: failed to create draft log for schedule', schedule.id, err);

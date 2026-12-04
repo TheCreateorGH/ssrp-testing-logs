@@ -5,7 +5,8 @@ const { canPerform } = require('../config/roles');
  *  (normal fetch/XHR) or a ?token= query param (needed for EventSource,
  *  which cannot send custom headers), and attaches req.session. */
 function attachSession(req, res, next) {
-    const token = req.headers['x-session-token'] || req.query.token;
+    const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const token = req.headers['x-session-token'] || req.query.token || bearer;
     req.session = getSession(token);
     next();
 }

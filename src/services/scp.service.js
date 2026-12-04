@@ -10,4 +10,12 @@ async function readSCPs() {
     }
 }
 
-module.exports = { readSCPs };
+async function writeSCPs(scps) {
+    if (!scps || typeof scps !== 'object' || Array.isArray(scps)) {
+        throw Object.assign(new Error('Invalid SCP package.'), { status: 400 });
+    }
+    await fs.writeFile(SCPS_FILE, JSON.stringify(scps, null, 2), 'utf8');
+    return scps;
+}
+
+module.exports = { readSCPs, writeSCPs };

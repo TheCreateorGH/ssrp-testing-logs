@@ -27,6 +27,19 @@ async function readAllEvents() {
     return events.filter(Boolean).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 }
 
+async function readEvent(id) {
+    id = sanitizeId(id);
+    if (EventCache.has(id)) return EventCache.get(id);
+    try {
+        const content = await fs.readFile(path.join(EVENTS_DIR, `${id}.md`), 'utf8');
+        const event = parseEventFrontmatter(content);
+        if (event) EventCache.set(id, event);
+        return event;
+    } catch {
+        return null;
+    }
+}
+
 /** Stamps updatedAt, writes the markdown file, and refreshes the cache. */
 async function saveEvent(event) {
     event.updatedAt = new Date().toISOString();
@@ -49,4 +62,4 @@ async function deleteEventFile(id) {
     }
 }
 
-module.exports = { readAllEvents, saveEvent, deleteEventFile };
+module.exports = { readAllEvents, readEvent, saveEvent, deleteEventFile };

@@ -4,31 +4,56 @@ const { DATA_DIR } = require('../config/paths');
 
 const FILE = path.join(DATA_DIR, 'containment_overrides.json');
 
-async function readAll() {
-    try {
-        return JSON.parse(await fs.readFile(FILE, 'utf8'));
-    } catch {
-        return {};
+function createContainmentStore(file = FILE) {
+    async function readAll() {
+        try {
+            return JSON.parse(await fs.readFile(file, 'utf8'));
+        } catch (error) {
+            if (error.code === 'ENOENT') return {};
+            return {};
+        }
     }
+
+    async function writeAll(data) {
+        await fs.writeFile(file, JSON.stringify(data, null, 2), 'utf8');
+    }
+
+    async function getOverrides() {
+        return readAll();
+    }
+
+    async function setOverride(scp, status, setBy) {
+        const all = await readAll();
+        all[scp] = { status, setBy, setAt: new Date().toISOString() };
+        await writeAll(all);
+        return all[scp];
+    }
+
+    async function clearOverride(scp) {
+        const all = await readAll();
+        if (!Object.prototype.hasOwnProperty.call(all, scp)) return null;
+        const cleared = all[scp];
+        delete all[scp];
+        await writeAll(all);
+        return cleared;
+    }
+
+    async function clearOverrides(scps) {
+        const unique = [...new Set((scps || []).map(String).filter(Boolean))];
+        const cleared = [];
+        for (const scp of unique) {
+            const override = await clearOverride(scp);
+            if (override) cleared.push({ scp, override });
+        }
+        return cleared;
+    }
+
+    return { getOverrides, setOverride, clearOverride, clearOverrides };
 }
 
-async function writeAll(data) {
-    await fs.writeFile(FILE, JSON.stringify(data, null, 2), 'utf8');
-}
+const defaultStore = createContainmentStore();
 
-async function getOverrides() {
-    return readAll();
-}
-
-/** Records an admin/security decision on a subject's containment state.
- *  status is 'secure' or 'breached' ("Fine" and "Breached" buttons). The
- *  timestamp lets the frontend's derivation logic know this override is
- *  newer than whatever log/event previously implied "Under Investigation". */
-async function setOverride(scp, status, setBy) {
-    const all = await readAll();
-    all[scp] = { status, setBy, setAt: new Date().toISOString() };
-    await writeAll(all);
-    return all[scp];
-}
-
-module.exports = { getOverrides, setOverride };
+module.exports = {
+    ...defaultStore,
+    createContainmentStore
+};

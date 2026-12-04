@@ -59,7 +59,8 @@ function normalizeLog(d) {
         crossContamination: Array.isArray(d.crossContamination) ? d.crossContamination : [],
 
         // Facility/log session grouping
-        sessionId: d.sessionId || null
+        sessionId: d.sessionId || null,
+        revision: Number.isInteger(d.revision) ? d.revision : null
     };
 }
 

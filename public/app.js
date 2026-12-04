@@ -342,8 +342,6 @@ const SystemOverlay = {
 /* ═══════════════════════════════════════════════════════════════════════════
    API
    ═══════════════════════════════════════════════════════════════════════ */
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE']);
-
 /* ═══════════════════════════════════════════════════════════════════════════
    SESSION  (Faction/clearance-aware login)
    ═══════════════════════════════════════════════════════════════════════ */
@@ -412,9 +410,8 @@ const Session = {
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   OFFLINE QUEUE  (advanced feature — queues mutations made while the
-   heartbeat/SSE has flagged the connection as down, and replays them in
-   order once connectivity is confirmed restored)
+   OFFLINE QUEUE  (legacy implementation retained for compatibility; edits
+   are intentionally not queued and fail explicitly while disconnected)
    ═══════════════════════════════════════════════════════════════════════ */
 const OFFLINE_QUEUE_KEY = 'ssrp_offline_queue';
 
@@ -495,14 +492,8 @@ const OfflineQueue = {
 
 const Api = {
     async req(method, path, body, opts_ = {}) {
-        // Advanced feature: offline-first queue. If the heartbeat has
-        // already detected a drop, don't even attempt a doomed fetch for
-        // writes — queue it and let OfflineQueue.flush() replay it once
-        // Heartbeat/SSE confirm the connection is back.
-        if (MUTATING_METHODS.has(method) && !Heartbeat.isOnline && !opts_.skipQueue) {
-            return OfflineQueue.enqueue(method, path, body);
-        }
-
+        // Always send mutations to the authoritative server. Disconnected
+        // edits must fail explicitly instead of creating local-only state.
         const opts = { method, headers: { 'Content-Type': 'application/json', 'X-Client-Id': CLIENT_ID } };
         if (Session.token) opts.headers['X-Session-Token'] = Session.token;
         if (body !== undefined) opts.body = JSON.stringify(body);
@@ -512,7 +503,6 @@ const Api = {
             res = await fetch(`${API_BASE}${path}`, opts);
         } catch (err) {
             Heartbeat.reportFailure();
-            if (MUTATING_METHODS.has(method) && !opts_.skipQueue) return OfflineQueue.enqueue(method, path, body);
             SystemOverlay.show(
                 new Error(`Unable to reach the site server at ${API_BASE || window.location.origin}. Confirm the facility network connection (VPN/Tailscale) and that the server process is active.`),
                 'CONNECTION_REFUSED', 'connection'
@@ -552,9 +542,13 @@ const Api = {
     updateLog: (id, payload) => Api.req('PUT', `/api/logs/${id}`, payload),
     deleteLog: id => Api.req('DELETE', `/api/logs/${id}`),
     getEvents: () => Api.req('GET', '/api/events'),
+    getSync: since => Api.req('GET', `/api/sync?since=${encodeURIComponent(since)}`, undefined, { skipQueue: true }),
     createEvent: payload => Api.req('POST', '/api/events', payload),
     deleteEvent: id => Api.req('DELETE', `/api/events/${id}`),
     importLog: content => Api.req('POST', '/api/import', { content }),
+    exportPackage: (scope, ids) => Api.req('POST', '/api/packages/export', { scope, ids }),
+    previewPackage: encodedPackage => Api.req('POST', '/api/packages/preview', { package: encodedPackage }),
+    importPackage: (encodedPackage, conflictPolicy = 'prompt', confirmed = false) => Api.req('POST', '/api/packages/import', { package: encodedPackage, conflictPolicy, confirmed }),
 
     listRoles: () => Api.req('GET', '/api/auth/roles', undefined, { skipQueue: true }),
     login: (name, role) => Api.req('POST', '/api/auth/login', { name, role }, { skipQueue: true }),
@@ -580,6 +574,7 @@ const Api = {
 
     getContainmentOverrides: () => Api.req('GET', '/api/containment', undefined, { skipQueue: true }),
     setContainmentStatus: (scp, status) => Api.req('PUT', `/api/containment/${scp}`, { status }),
+    executeConsoleCommand: (command, args = []) => Api.req('POST', '/api/execute', { command, args }, { skipQueue: true }),
 
     adminGetPermissionCatalog: () => Api.req('GET', '/api/admin/permissions/catalog', undefined, { skipQueue: true }),
     adminGetRolePermissions: role => Api.req('GET', `/api/admin/permissions/roles/${role}`, undefined, { skipQueue: true }),
@@ -596,13 +591,27 @@ const Api = {
    ═══════════════════════════════════════════════════════════════════════ */
 const Heartbeat = {
     _timer: null,
+    _visibilityHandler: null,
     _consecutiveFailures: 0,
-    _intervalMs: 8000,
+    _intervalMs: 15000,
     isOnline: true,
 
     start() {
-        this._ping();
-        this._timer = setInterval(() => this._ping(), this._intervalMs);
+        if (this._visibilityHandler) return;
+        this._visibilityHandler = () => {
+            if (document.hidden) {
+                clearInterval(this._timer);
+                this._timer = null;
+                return;
+            }
+            this._ping();
+            this._timer = setInterval(() => this._ping(), this._intervalMs);
+        };
+        document.addEventListener('visibilitychange', this._visibilityHandler);
+        if (!document.hidden) {
+            this._ping();
+            this._timer = setInterval(() => this._ping(), this._intervalMs);
+        }
     },
 
     async _ping() {
@@ -644,7 +653,6 @@ const Heartbeat = {
         this.isOnline = true;
         if (SystemOverlay.currentKind === 'connection') SystemOverlay.hide();
         if (wasDown) {
-            await OfflineQueue.flush();
             try { await loadAll(); applySettings(); Dashboard.render(); StatusStrip.syncAll(); Toast.show('Connection restored', 'success'); }
             catch { /* a fresh failure will be reported by the next heartbeat/request */ }
         }
@@ -667,6 +675,7 @@ const INITIAL_WORKING_STATE = {
 
 const S = {
     logs: [], events: [], scps: {}, settings: {},
+    syncRevision: 0,
     currentId: null, editMode: false,
     w: JSON.parse(JSON.stringify(INITIAL_WORKING_STATE)),
     timer: { interval: null, startTime: null, running: false },
@@ -1139,6 +1148,9 @@ const Timer = {
    TIMELINE
    ═══════════════════════════════════════════════════════════════════════ */
 const Timeline = {
+    _renderTimer: null,
+    MAX_RENDERED_ENTRIES: 300,
+
     renderButtons() {
         document.getElementById('timelineButtons').innerHTML = TIMELINE_GROUPS.map(group => `
       <div class="tl-group">
@@ -1167,7 +1179,7 @@ const Timeline = {
                 document.querySelectorAll('.tl-btn').forEach(b => { if (!b.classList.contains('is-fired')) b.disabled = false; });
             }
         }
-        this.renderFeed();
+        this.scheduleFeedRender();
     },
 
     addManual() {
@@ -1186,15 +1198,54 @@ const Timeline = {
         ].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
     },
 
-    renderFeed() {
+    scheduleFeedRender() {
+        if (document.hidden || this._renderTimer) return;
+        this._renderTimer = setTimeout(() => {
+            this._renderTimer = null;
+            if (!document.hidden) this.renderFeed();
+        }, 250);
+    },
+
+    renderFeed(immediate = false) {
+        if (!immediate && document.hidden) return;
+        if (immediate && this._renderTimer) {
+            clearTimeout(this._renderTimer);
+            this._renderTimer = null;
+        }
         const feed = document.getElementById('activityFeed');
-        const all = this._combined();
-        if (!all.length) { feed.innerHTML = `<div class="feed-empty">${I18n.t('dashboard.no_entries')}</div>`; return; }
-        feed.innerHTML = all.map(e => {
+        const all = this._combined().slice(-this.MAX_RENDERED_ENTRIES);
+        if (!all.length) {
+            feed.replaceChildren(Object.assign(document.createElement('div'), {
+                className: 'feed-empty',
+                textContent: I18n.t('dashboard.no_entries')
+            }));
+            return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        all.forEach(e => {
             const ts = new Date(e.timestamp).toISOString().slice(11, 19);
-            return `<div class="feed-entry feed-entry--${e.type}"><span class="feed-entry__ts">[${ts}]</span><span class="feed-entry__text">${escHtml(timelineLabel(e.event))}</span></div>`;
-        }).join('');
+            const entry = document.createElement('div');
+            entry.className = `feed-entry feed-entry--${e.type}`;
+            const timestamp = document.createElement('span');
+            timestamp.className = 'feed-entry__ts';
+            timestamp.textContent = `[${ts}]`;
+            const text = document.createElement('span');
+            text.className = 'feed-entry__text';
+            text.textContent = timelineLabel(e.event);
+            entry.append(timestamp, text);
+            fragment.appendChild(entry);
+        });
+        feed.replaceChildren(fragment);
         feed.scrollTop = feed.scrollHeight;
+    },
+
+    flushScheduledRender() {
+        if (this._renderTimer) {
+            clearTimeout(this._renderTimer);
+            this._renderTimer = null;
+        }
+        this.renderFeed(true);
     }
 };
 
@@ -1420,7 +1471,7 @@ const LogForm = {
         this.updateSignature();
         this.renderFinalStatusBar();
         this.renderSubStatusBar(S.w.finalStatus);
-        Timeline.renderFeed();
+        Timeline.renderFeed(true);
     },
 
     clearFields() {
@@ -1443,7 +1494,7 @@ const LogForm = {
         this.updateSignature();
         this.renderFinalStatusBar();
         this.renderSubStatusBar('Success');
-        Timeline.renderFeed();
+        Timeline.renderFeed(true);
     },
 
     /** Populates the "Required Clearance to View" select, capped to the
@@ -1546,13 +1597,17 @@ const CrossTest = {
    ═══════════════════════════════════════════════════════════════════════ */
 const Dashboard = {
     _renderTimer: null,
+    _renderPending: false,
+    MAX_RENDERED_ITEMS: 300,
 
     scheduleRender() {
+        this._renderPending = true;
+        if (document.hidden) return;
         if (this._renderTimer) return;
         this._renderTimer = setTimeout(() => {
             this._renderTimer = null;
-            this.render();
-        }, 50);
+            if (!document.hidden) this.render();
+        }, 100);
     },
 
     computeStats() {
@@ -1605,9 +1660,13 @@ const Dashboard = {
     },
 
     async render() {
+        if (document.hidden) {
+            this._renderPending = true;
+            return;
+        }
+        this._renderPending = false;
         this.computeStats();
         OpsConsole.refreshBreachIndicator();
-        await FacilitySession.load();
 
         const combined = this._filtered();
         document.getElementById('resultCount').textContent = I18n.t('dashboard.results', { count: combined.length });
@@ -1625,7 +1684,7 @@ const Dashboard = {
         }
 
         const groups = {};
-        combined.forEach(item => {
+        combined.slice(0, this.MAX_RENDERED_ITEMS).forEach(item => {
             const sid = item.sessionId || '__none__';
             (groups[sid] = groups[sid] || []).push(item);
         });
@@ -1714,7 +1773,7 @@ const Dashboard = {
         <span class="status-tag status-tag--solid status-tag--${type}">${escHtml(ev.type)}</span>
       </div>
       <div class="record-card__body">
-        <div class="record-card__meta"><strong>${escHtml(ev.researcherName || '—')}</strong> · ${escHtml(ev.researcherRank || '')}<br>${formatRelative(ev.createdAt)}</div>
+        <div class="record-card__meta"><strong>${escHtml(ev.researcherName || 'SITE-SECURITY')}</strong> · ${escHtml(ev.researcherRank || 'TEST ESCALATION ALERT')}<br>${formatRelative(ev.createdAt)}</div>
         <div class="record-card__event-text">${escHtml(ev.status || '')}</div>
         ${(ev.type === 'BREACH' || ev.type === 'BREACH_END') && ev.scp ? `<div class="badge-row"><span class="pbadge">SCP-${escHtml(ev.scp)} ${escHtml(scp.name || '')}</span></div>` : ''}
       </div>
@@ -2563,6 +2622,62 @@ const OpsConsole = {
             Modal.close('import');
             await Views.showDashboard();
         } catch { /* toast already shown */ }
+    },
+
+    async generatePackage() {
+        const scope = document.getElementById('packageExportScope').value;
+        try {
+            const result = await Api.exportPackage(scope);
+            document.getElementById('packageExportOutput').value = result.package;
+            Toast.show(`Generated ${result.summary.kind} package`, 'success');
+        } catch { /* toast already shown */ }
+    },
+
+    async copyPackage() {
+        const value = document.getElementById('packageExportOutput').value;
+        if (!value) { Toast.show('Generate a package first', 'error'); return; }
+        await navigator.clipboard?.writeText(value);
+        Toast.show('Package copied', 'success');
+    },
+
+    async previewPackage() {
+        const value = document.getElementById('packageImportTextarea').value.trim();
+        if (!value) { Toast.show('Paste an SSRP package first', 'error'); return; }
+        try {
+            const preview = await Api.previewPackage(value);
+            Toast.show(`${preview.kind}: ${preview.counts.logs} logs, ${preview.counts.events} events, ${preview.conflicts.length} conflict(s)`, 'success');
+        } catch { /* toast already shown */ }
+    },
+
+    async submitPackageImport() {
+        const value = document.getElementById('packageImportTextarea').value.trim();
+        if (!value) { Toast.show('Paste an SSRP package first', 'error'); return; }
+        const policy = document.getElementById('packageConflictPolicy').value;
+        try {
+            const preview = await Api.previewPackage(value);
+            if (preview.kind === 'full') {
+                const confirmed = await ConfirmDialog.ask('Import this full snapshot?', 'This replaces configuration data currently on the server.');
+                if (!confirmed) return;
+            }
+            if (preview.conflicts.length && policy === 'prompt') {
+                const confirmed = await ConfirmDialog.ask(`Replace ${preview.conflicts.length} conflicting record(s)?`, 'Choose Cancel to skip conflicts or Confirm to replace them.');
+                if (!confirmed) {
+                    return await this.importWithPolicy(value, 'skip');
+                }
+            }
+            await this.importWithPolicy(value, preview.conflicts.length ? policy : 'replace');
+        } catch { /* toast already shown */ }
+    },
+
+    async importWithPolicy(value, policy) {
+        try {
+            const preview = await Api.previewPackage(value);
+            const result = await Api.importPackage(value, policy, preview.kind === 'full');
+            Toast.show(`Imported ${result.imported.logs} log(s), ${result.imported.events} event(s), ${result.imported.settings ? 'settings' : '0 settings'}`, 'success');
+            document.getElementById('packageImportTextarea').value = '';
+            Modal.close('package-import');
+            await Views.showDashboard();
+        } catch { /* toast already shown */ }
     }
 };
 
@@ -2659,14 +2774,14 @@ const RealtimeFeed = {
         this._source = source;
 
         source.addEventListener('hello', () => this._setStatus('connected'));
-        source.addEventListener('log:upsert', e => this._onLogUpsert(JSON.parse(e.data)));
-        source.addEventListener('log:deleted', e => this._onLogDeleted(JSON.parse(e.data)));
-        source.addEventListener('event:created', e => this._onEventCreated(JSON.parse(e.data)));
-        source.addEventListener('event:deleted', e => this._onEventDeleted(JSON.parse(e.data)));
+        source.addEventListener('log:upsert', e => this._receive('log:upsert', JSON.parse(e.data)));
+        source.addEventListener('log:deleted', e => this._receive('log:deleted', JSON.parse(e.data)));
+        source.addEventListener('event:created', e => this._receive('event:created', JSON.parse(e.data)));
+        source.addEventListener('event:deleted', e => this._receive('event:deleted', JSON.parse(e.data)));
         source.addEventListener('schedule:due', e => this._onScheduleDue(JSON.parse(e.data)));
         source.addEventListener('logsession:created', e => this._onLogSessionCreated(JSON.parse(e.data)));
         source.addEventListener('containment:override', e => this._onContainmentOverride(JSON.parse(e.data)));
-        source.onopen = () => this._setStatus('connected');
+        source.onopen = () => { this._setStatus('connected'); this.reconcile(); };
         source.onerror = () => this._setStatus('reconnecting'); // native EventSource auto-retries
     },
 
@@ -2688,6 +2803,11 @@ const RealtimeFeed = {
     },
 
     _onContainmentOverride(override) {
+        if (override.cleared) {
+            delete ContainmentBoard.overrides[override.scp];
+        } else if (override.status) {
+            ContainmentBoard.overrides[override.scp] = override;
+        }
         if (document.getElementById('view-board')?.classList.contains('is-active')) ContainmentBoard.render();
     },
 
@@ -2701,6 +2821,35 @@ const RealtimeFeed = {
     },
 
     _isSelf(payload) { return payload._origin && payload._origin === CLIENT_ID; },
+
+    async reconcile() {
+        try {
+            const data = await Api.getSync(S.syncRevision);
+            for (const change of data.changes.sort((a, b) => a.revision - b.revision)) {
+                this._apply(change.event, change.payload);
+            }
+            if (data.revision > S.syncRevision) S.syncRevision = data.revision;
+        } catch { /* the live stream remains authoritative after a retry */ }
+    },
+
+    _receive(event, payload) {
+        const revision = Number(payload._revision || 0);
+        if (revision && revision > S.syncRevision + 1) {
+            this.reconcile().then(() => this._apply(event, payload));
+            return;
+        }
+        this._apply(event, payload);
+    },
+
+    _apply(event, payload) {
+        const revision = Number(payload._revision || 0);
+        if (revision && revision <= S.syncRevision) return;
+        if (revision) S.syncRevision = revision;
+        if (event === 'log:upsert') this._onLogUpsert(payload);
+        else if (event === 'log:deleted') this._onLogDeleted(payload);
+        else if (event === 'event:created') this._onEventCreated(payload);
+        else if (event === 'event:deleted') this._onEventDeleted(payload);
+    },
 
     _onLogUpsert(log) {
         const idx = S.logs.findIndex(l => l.id === log.id);
@@ -2932,7 +3081,7 @@ const Views = {
         document.getElementById('sessionBadge').classList.remove('hidden');
         document.getElementById('topbarAuthActions').classList.remove('hidden');
         document.getElementById('adminNavBtn').classList.toggle('hidden', !Session.isAdmin());
-        document.getElementById('terminal-div').classList.toggle('hidden', !Session.isAdmin());
+        document.getElementById('terminal-div').classList.toggle('hidden', !Session.can('MANAGE:CONSOLE'));
         document.getElementById('newLogBtn').classList.toggle('hidden', !Session.can('CREATE:TEST'));
         document.getElementById('sessionBadgeRole').textContent = Session.roleCode;
         document.getElementById('sessionBadgeName').textContent = Session.name;
@@ -3095,6 +3244,10 @@ function handleAction(action, el) {
         case 'submit-threat': OpsConsole.submitThreat(d.value); break;
         case 'submit-cdc': OpsConsole.submitCdc(d.value); break;
         case 'submit-import': OpsConsole.submitImport(); break;
+        case 'generate-package': OpsConsole.generatePackage(); break;
+        case 'copy-package': OpsConsole.copyPackage(); break;
+        case 'preview-package': OpsConsole.previewPackage(); break;
+        case 'submit-package-import': OpsConsole.submitPackageImport(); break;
 
         case 'confirm-yes': ConfirmDialog.resolve(true); break;
         case 'confirm-no': ConfirmDialog.resolve(false); break;
@@ -3200,6 +3353,12 @@ function initShortcuts() {
    WIRING
    ═══════════════════════════════════════════════════════════════════════ */
 function wireStaticListeners() {
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        if (Dashboard._renderPending) Dashboard.scheduleRender();
+        Timeline.flushScheduledRender();
+    });
+
     // Delegated click handling for every data-action element (static or dynamic)
     document.addEventListener('click', e => {
         const el = e.target.closest('[data-action]');
@@ -3243,7 +3402,11 @@ function wireStaticListeners() {
 
     // Manual timeline entry — Enter key
     document.getElementById('fManualEntry').addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); Timeline.addManual(); }
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            if (e.isComposing || e.keyCode === 229) return;
+            Timeline.addManual();
+        }
     });
 
     // Personnel count inputs re-render the casualty seg bars
@@ -3272,13 +3435,31 @@ function wireStaticListeners() {
         document.getElementById('rememberMeChip').classList.toggle('is-on', e.target.checked);
     });
     ['loginUsername', 'loginPassword'].forEach(id => {
-        document.getElementById(id).addEventListener('keydown', e => { if (e.key === 'Enter') LoginView.submitLogin(); });
+        document.getElementById(id).addEventListener('keydown', e => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.isComposing || e.keyCode === 229) return;
+                LoginView.submitLogin();
+            }
+        });
     });
     ['regUsername', 'regDisplayName', 'regPassword'].forEach(id => {
-        document.getElementById(id).addEventListener('keydown', e => { if (e.key === 'Enter') LoginView.submitRegister(); });
+        document.getElementById(id).addEventListener('keydown', e => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.isComposing || e.keyCode === 229) return;
+                LoginView.submitRegister();
+            }
+        });
     });
     ['pwOld', 'pwNew'].forEach(id => {
-        document.getElementById(id).addEventListener('keydown', e => { if (e.key === 'Enter') ChangePasswordView.submit(); });
+        document.getElementById(id).addEventListener('keydown', e => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (e.isComposing || e.keyCode === 229) return;
+                ChangePasswordView.submit();
+            }
+        });
     });
 
     // Containment status board filters
@@ -3315,6 +3496,13 @@ function wireStaticListeners() {
         if (Session.loadPersisted()) {
             try {
                 const who = await Api.req('GET', '/api/auth/whoami', undefined, { skipQueue: true });
+                Session.permissions = Array.isArray(who.permissions) ? who.permissions : [];
+                Session.roleCode = who.roleCode || Session.roleCode;
+                Session.roleName = who.roleName || Session.roleName;
+                Session.clearance = Number.isFinite(who.clearance) ? who.clearance : Session.clearance;
+                Session.userId = who.userId || Session.userId;
+                Session.username = who.username || Session.username;
+                Session.name = who.name || Session.name;
                 Session.mustChangePassword = !!who.mustChangePassword;
                 if (Session.mustChangePassword) Views.showChangePassword();
                 else await Views.enterApp();

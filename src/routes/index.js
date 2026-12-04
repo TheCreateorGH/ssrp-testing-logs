@@ -14,6 +14,9 @@ const crossTestRoutes = require('./crosstest.routes');
 const logSessionRoutes = require('./logsession.routes');
 const containmentRoutes = require('./containment.routes');
 const controlRoutes = require('./control.routes');
+const syncRoutes = require('./sync.routes');
+const consoleRoutes = require('./console.routes');
+const packageRoutes = require('./package.routes');
 const { verifyIdentity, requirePermission } = require('../middleware/permission.middleware');
 
 const router = Router();
@@ -39,5 +42,8 @@ router.use('/containment', verifyIdentity, containmentRoutes);
 // Control actions use the same identity refresh as the web console, so a
 // deleted or suspended account cannot keep using a permanent device token.
 router.use('/control', verifyIdentity, controlRoutes);
+router.use('/sync', verifyIdentity, syncRoutes);
+router.use('/packages', verifyIdentity, packageRoutes);
+router.use('/', verifyIdentity, consoleRoutes);
 
 module.exports = router;

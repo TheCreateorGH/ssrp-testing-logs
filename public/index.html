@@ -6,6 +6,10 @@
 <meta name="theme-color" content="#0a0b0d">
 <meta name="description" content="SSRP site security reporting and containment operations console.">
 <title>☣ SSRP — Site Security Reporting Platform</title>
+<link rel="icon" href="/favicons/favicon-32x32.ico" sizes="32x32">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicons/favicon-16x16.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicons/favicon-32x32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/favicons/apple-touch-icon-180x180.png">
 <link rel="stylesheet" href="style.css">
 <script src="vendor/jquery/jquery.min.js"></script>
 <script src="vendor/jquery-terminal/js/jquery.terminal.min.js"></script>
@@ -76,7 +80,7 @@
 <!-- ═══ Topbar ══════════════════════════════════════════════════════════════ -->
 <header class="topbar">
   <div class="topbar__brand">
-    <div class="brand-mark">☣</div>
+    <img class="brand-mark" src="/logo.png" alt="SSRP">
     <div class="brand-text">
       <div class="brand-title" id="brandTitle">SSRP</div>
       <div class="brand-sub" id="brandSub">Site Security Reporting Platform</div>
@@ -195,6 +199,12 @@
       <button class="drawer__item" data-action="open-modal" data-modal="import" data-ops-action="IMPORT:TEST">
         <svg class="icon"><use href="#icon-upload"/></svg><span>Import Markdown Log</span><svg class="icon icon--sm drawer__lock hidden"><use href="#icon-lock"/></svg>
       </button>
+      <button class="drawer__item" data-action="open-modal" data-modal="package-export">
+        <svg class="icon"><use href="#icon-download"/></svg><span>Export Package</span>
+      </button>
+      <button class="drawer__item" data-action="open-modal" data-modal="package-import" data-ops-action="IMPORT:TEST">
+        <svg class="icon"><use href="#icon-upload"/></svg><span>Import Package</span><svg class="icon icon--sm drawer__lock hidden"><use href="#icon-lock"/></svg>
+      </button>
     </div>
     <div class="drawer__group hidden" id="terminal-div">
       <div class="drawer__group-label">Shell</div>
@@ -214,6 +224,47 @@
     </div>
     <div class="modal__foot">
       <button class="btn btn--primary" data-action="submit-import">Import Log</button>
+      <button class="btn btn--ghost" data-action="close-modal">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-layer" id="modal-package-export">
+  <div class="modal">
+    <div class="modal__head"><span class="modal__title"><svg class="icon"><use href="#icon-download"/></svg>Export Encoded Package</span><button class="btn btn--icon btn--ghost" data-action="close-modal"><svg class="icon"><use href="#icon-x"/></svg></button></div>
+    <div class="modal__body">
+      <p class="modal__desc">Exports a compressed, checksummed Base64 string. This is encoding, not encryption.</p>
+      <select id="packageExportScope">
+        <option value="logs">Test logs</option>
+        <option value="events">Facility events</option>
+        <option value="settings">Site settings</option>
+        <option value="full">Full approved snapshot</option>
+      </select>
+      <textarea id="packageExportOutput" rows="10" placeholder="Generated package will appear here..." readonly></textarea>
+    </div>
+    <div class="modal__foot">
+      <button class="btn btn--primary" data-action="generate-package">Generate Package</button>
+      <button class="btn btn--ghost" data-action="copy-package">Copy String</button>
+      <button class="btn btn--ghost" data-action="close-modal">Close</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-layer" id="modal-package-import">
+  <div class="modal">
+    <div class="modal__head"><span class="modal__title"><svg class="icon"><use href="#icon-upload"/></svg>Import Encoded Package</span><button class="btn btn--icon btn--ghost" data-action="close-modal"><svg class="icon"><use href="#icon-x"/></svg></button></div>
+    <div class="modal__body">
+      <p class="modal__desc">Paste an SSRP package string. Conflicting record IDs require an explicit choice.</p>
+      <textarea id="packageImportTextarea" rows="12" placeholder="SSRP Base64 package"></textarea>
+      <select id="packageConflictPolicy" style="margin-top:10px">
+        <option value="prompt">Prompt before conflicts</option>
+        <option value="replace">Replace conflicts</option>
+        <option value="skip">Skip conflicts</option>
+      </select>
+    </div>
+    <div class="modal__foot">
+      <button class="btn btn--primary" data-action="preview-package">Preview Package</button>
+      <button class="btn btn--primary" data-action="submit-package-import">Import Package</button>
       <button class="btn btn--ghost" data-action="close-modal">Cancel</button>
     </div>
   </div>
@@ -395,7 +446,7 @@
     <div class="login-shell">
       <div class="login-card">
         <div class="login-card__brand">
-          <div class="brand-mark" style="width:52px;height:52px;font-size:24px">☣</div>
+          <img class="brand-mark" src="/logo.png" alt="SSRP" style="width:52px;height:52px">
           <div class="login-card__title" id="loginCardTitle">SSRP ACCESS TERMINAL</div>
           <div class="login-card__sub" id="loginCardSub">Present credentials to open a site session</div>
         </div>
@@ -455,7 +506,7 @@
     <div class="login-shell">
       <div class="login-card">
         <div class="login-card__brand">
-          <div class="brand-mark" style="width:52px;height:52px;font-size:24px">☣</div>
+          <img class="brand-mark" src="/logo.png" alt="SSRP" style="width:52px;height:52px">
           <div class="login-card__title">PASSWORD CHANGE REQUIRED</div>
           <div class="login-card__sub">Your current password was issued temporarily and must be changed before continuing.</div>
         </div>
@@ -833,32 +884,25 @@
 <script src="vendor/jspdf/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
 <script>
-$('#terminal').terminal({
-    help: function() {
-        this.echo('Verfügbare Befehle: help, clear, stats, say <text>, dellogs, reload');
-    },
-
-    reload: function() {
-        window.location.reload();
-    },
-
-    dellogs: async function() {
-        try {
-            const response = await fetch("/api/execute", {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ command: 'dellogs', args: [] })
-            });
-
-            if (response.ok) {
-                return "Deleted all Logs. Run 'reload' to see changes.";
-            } else {
-                return "An Error occurred on the server.";
-            }
-        } catch (error) {
-            return "Network Error: Could not connect to server.";
-        }
+async function executeConsoleCommand(command, args = []) {
+    try {
+        const result = await Api.executeConsoleCommand(command, args);
+        return result.output || '';
+    } catch (error) {
+        return `Error: ${error.message}`;
     }
+}
+
+$('#terminal').terminal({
+    help: function() { return executeConsoleCommand('help'); },
+    clear: function() { this.clear(); },
+    reload: function() { window.location.reload(); },
+    dellogs: function(...args) { return executeConsoleCommand('dellogs', args); },
+    stats: function(...args) { return executeConsoleCommand('stats', args); },
+    status: function(...args) { return executeConsoleCommand('status', args); },
+    logs: function(...args) { return executeConsoleCommand('logs', args); },
+    sessions: function(...args) { return executeConsoleCommand('sessions', args); },
+    whoami: function(...args) { return executeConsoleCommand('whoami', args); }
 }, {
     greetings: 'SCP Foundation Terminal. CLASSIFIED',
     prompt: 'user@scpf:~$ ',

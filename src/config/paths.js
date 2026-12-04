@@ -10,6 +10,9 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
 const SCPS_FILE = path.join(DATA_DIR, 'scps.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const SYNC_STATE_FILE = path.join(DATA_DIR, 'sync_state.json');
+const CHANGE_HISTORY_FILE = path.join(DATA_DIR, 'change_history.jsonl');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 
 /** Ensure the directories the app writes to actually exist. Call once at boot. */
 function ensureDirs() {
@@ -26,5 +29,8 @@ module.exports = {
     PUBLIC_DIR,
     SCPS_FILE,
     SETTINGS_FILE,
+    SYNC_STATE_FILE,
+    CHANGE_HISTORY_FILE,
+    SESSIONS_FILE,
     ensureDirs
 };

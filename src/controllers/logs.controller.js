@@ -8,7 +8,17 @@ const { normalizeLog } = require('../utils/normalize');
 const { sanitizeId } = require('../utils/sanitize');
 const { assessGroup } = require('../services/crosscontamination.service');
 const { getActiveSessionId } = require('../services/logsession.service');
+const syncService = require('../services/sync.service');
+const { clearOverrides } = require('../services/containment.service');
 const hub = require('../realtime/hub');
+
+function actor(req) {
+    return {
+        userId: req.session.userId,
+        name: req.session.name,
+        roleCode: req.session.roleCode
+    };
+}
 
 /** A log is visible if the session's clearance meets the log's required
  *  viewClearance, OR the session's role is explicitly granted access via
@@ -64,9 +74,22 @@ async function createLog(req, res) {
     const log = normalizeLog({ ...req.body, id, createdAt: now, updatedAt: now, crossContamination, sessionId });
     if (!log) return res.status(400).json({ error: 'Invalid payload' });
 
-    await saveLog(log, scps);
-    await hub.broadcast('log:upsert', log, req.headers['x-client-id']);
-    res.status(201).json(log);
+    const committed = await syncService.commitChange({
+        resource: 'log',
+        operation: 'create',
+        id,
+        actor: actor(req),
+        originClientId: req.headers['x-client-id']
+    }, async revision => {
+        log.revision = revision;
+        return saveLog(log, scps);
+    });
+    const saved = committed.result;
+    for (const { scp } of await clearOverrides([saved.scp, ...(saved.crossScps || [])])) {
+        await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+    }
+    await hub.broadcast('log:upsert', { ...saved, _revision: committed.change.revision }, req.headers['x-client-id']);
+    res.status(201).json(saved);
 }
 
 async function updateLog(req, res) {
@@ -91,24 +114,57 @@ async function updateLog(req, res) {
         crossContamination
     });
 
-    await saveLog(updated, scps);
-    await hub.broadcast('log:upsert', updated, req.headers['x-client-id']);
-    res.json(updated);
+    const committed = await syncService.commitChange({
+        resource: 'log',
+        operation: 'update',
+        id: existing.id,
+        before: existing,
+        actor: actor(req),
+        originClientId: req.headers['x-client-id']
+    }, async revision => {
+        updated.revision = revision;
+        return saveLog(updated, scps);
+    });
+    const saved = committed.result;
+    for (const { scp } of await clearOverrides([saved.scp, ...(saved.crossScps || [])])) {
+        await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+    }
+    await hub.broadcast('log:upsert', { ...saved, _revision: committed.change.revision }, req.headers['x-client-id']);
+    res.json(saved);
 }
 
 async function removeLog(req, res) {
     const existing = await readLog(req.params.id);
-    if (!existing || !await deleteLogFile(req.params.id)) {
+    if (!existing) {
         return res.status(404).json({ error: 'Not found' });
     }
+    const committed = await syncService.commitChange({
+        resource: 'log',
+        operation: 'delete',
+        id: req.params.id,
+        before: existing,
+        actor: actor(req),
+        originClientId: req.headers['x-client-id']
+    }, async () => {
+        if (!await deleteLogFile(req.params.id)) {
+            const error = new Error('Not found');
+            error.status = 404;
+            throw error;
+        }
+        return null;
+    });
     await hub.broadcast('log:deleted', {
         id: req.params.id,
+        _revision: committed.change.revision,
         _visibility: {
             viewClearance: existing.viewClearance,
             roleOverrides: existing.roleOverrides
         }
     }, req.headers['x-client-id']);
-    res.json({ deleted: true });
+    for (const { scp } of await clearOverrides([existing.scp, ...(existing.crossScps || [])])) {
+        await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+    }
+    res.json({ deleted: true, revision: committed.change.revision });
 }
 
 async function exportLog(req, res) {

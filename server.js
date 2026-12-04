@@ -11,32 +11,6 @@ const logSessionService = require('./src/services/logsession.service');
 const { IP, PORT } = require('./src/config/network');
 const websocket = require('./src/realtime/websocket');
 
-app.post('/api/execute', async (req, res) => {
-    const { command, args } = req.body;
-
-    if (command === 'dellogs') {
-        try {
-            const logsDir = path.join(__dirname, 'facility_logs');
-
-            await fs.access(logsDir);
-            const files = await fs.readdir(logsDir);
-
-            await Promise.all(
-                files.map(file => fs.rm(path.join(logsDir, file), { recursive: true, force: true }))
-            );
-
-            return res.json({ output: 'Deleted all Logs.' });
-        } catch (error) {
-            if (error.code === 'ENOENT') {
-                return res.json({ output: 'Log directory "facility_logs" does not exist.' });
-            }
-            return res.status(500).json({ error: 'Failed to delete logs.', details: error.message });
-        }
-    }
-
-    return res.json({ output: `Unbekannter Server-Befehl: ${command}` });
-});
-
 (async () => {
     await userService.ensureBootstrapAdmin();
     await logSessionService.ensureDefaultSession();

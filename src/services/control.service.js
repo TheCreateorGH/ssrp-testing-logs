@@ -2,6 +2,8 @@ const { v4: uuidv4 } = require('uuid');
 
 const { readAllEvents, saveEvent } = require('./event.service');
 const { getActiveSessionId } = require('./logsession.service');
+const syncService = require('./sync.service');
+const { clearOverrides } = require('./containment.service');
 const hub = require('../realtime/hub');
 
 const ALARM_LEVELS = ['None', 'Class-D', 'Chaos Insurgency', 'Breach', 'Site Lockdown'];
@@ -50,9 +52,27 @@ async function record(req, fields) {
         ...actorFields(req.session, fields.source)
     };
     delete event.source;
-    await saveEvent(event);
-    await hub.broadcast('event:created', event, req.headers['x-client-id']);
-    return event;
+    const committed = await syncService.commitChange({
+        resource: 'event',
+        operation: 'create',
+        id: event.id,
+        actor: {
+            userId: req.session.userId,
+            name: req.session.name,
+            roleCode: req.session.roleCode
+        },
+        originClientId: req.headers['x-client-id']
+    }, async revision => {
+        event.revision = revision;
+        return saveEvent(event);
+    });
+    if (['BREACH', 'BREACH_END', 'CDC_RIOT'].includes(committed.result.type) && committed.result.scp) {
+        for (const { scp } of await clearOverrides([committed.result.scp])) {
+            await hub.broadcast('containment:override', { scp, status: null, cleared: true }, req.headers['x-client-id']);
+        }
+    }
+    await hub.broadcast('event:created', { ...committed.result, _revision: committed.change.revision }, req.headers['x-client-id']);
+    return committed.result;
 }
 
 function getIncidentPreset(key) {

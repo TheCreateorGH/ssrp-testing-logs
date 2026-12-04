@@ -18,4 +18,12 @@ async function readSettings() {
     }
 }
 
-module.exports = { readSettings, DEFAULT_SETTINGS };
+async function writeSettings(settings) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+        throw Object.assign(new Error('Invalid settings package.'), { status: 400 });
+    }
+    await fs.writeFile(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8');
+    return settings;
+}
+
+module.exports = { readSettings, writeSettings, DEFAULT_SETTINGS };

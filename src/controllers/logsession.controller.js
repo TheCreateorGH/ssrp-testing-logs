@@ -1,6 +1,7 @@
 const logSessionService = require('../services/logsession.service');
 const { saveEvent } = require('../services/event.service');
 const { v4: uuidv4 } = require('uuid');
+const syncService = require('../services/sync.service');
 const hub = require('../realtime/hub');
 
 async function list(req, res) {
@@ -26,8 +27,21 @@ async function create(req, res) {
             status: r.status, sessionId: session.id,
             createdAt: now, updatedAt: now
         };
-        await saveEvent(event);
-        await hub.broadcast('event:created', event, req.headers['x-client-id']);
+        const committed = await syncService.commitChange({
+            resource: 'event',
+            operation: 'session-reset',
+            id: event.id,
+            actor: {
+                userId: req.session.userId,
+                name: req.session.name,
+                roleCode: req.session.roleCode
+            },
+            originClientId: req.headers['x-client-id']
+        }, async revision => {
+            event.revision = revision;
+            return saveEvent(event);
+        });
+        await hub.broadcast('event:created', { ...committed.result, _revision: committed.change.revision }, req.headers['x-client-id']);
     }
 
     await hub.broadcast('logsession:created', session, req.headers['x-client-id']);

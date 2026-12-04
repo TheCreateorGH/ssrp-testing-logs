@@ -575,6 +575,8 @@ const Api = {
     getContainmentOverrides: () => Api.req('GET', '/api/containment', undefined, { skipQueue: true }),
     setContainmentStatus: (scp, status) => Api.req('PUT', `/api/containment/${scp}`, { status }),
     executeConsoleCommand: (command, args = []) => Api.req('POST', '/api/execute', { command, args }, { skipQueue: true }),
+    getMobileDashboard: () => Api.req('GET', '/api/mobile-dashboard', undefined, { skipQueue: true }),
+    saveMobileDashboard: config => Api.req('PUT', '/api/mobile-dashboard', { config }, { skipQueue: true }),
 
     adminGetPermissionCatalog: () => Api.req('GET', '/api/admin/permissions/catalog', undefined, { skipQueue: true }),
     adminGetRolePermissions: role => Api.req('GET', `/api/admin/permissions/roles/${role}`, undefined, { skipQueue: true }),
@@ -2531,17 +2533,26 @@ const OpsConsole = {
         Modal.open('breach-end');
     },
 
-    async submitBreachEnd(breachId, scpNum) {
+    async submitBreachEnd(breachId, scpNum, status = 'Breach Terminated', successMessage = I18n.t('toasts.breach_ended')) {
         try {
             await Api.createEvent({
                 type: 'BREACH_END', scp: scpNum, linkedEventId: breachId,
                 researcherName: 'SITE-SECURITY', researcherRank: 'AUTOMATED-ALERT',
-                status: 'Breach Terminated', createdAt: new Date().toISOString()
+                status, createdAt: new Date().toISOString()
             });
-            Toast.show(I18n.t('toasts.breach_ended'), 'success');
+            Toast.show(successMessage, 'success');
             Modal.close('breach-end');
-            await loadAll(); Dashboard.render();
+            await loadAll(); Dashboard.render(); PhoneDashboard.render();
         } catch { /* toast already shown */ }
+    },
+
+    async submitCdcRiotEnd() {
+        const riot = this.getActiveBreaches().find(event => event.type === 'CDC_RIOT');
+        if (!riot) {
+            PhoneDashboard.render();
+            return;
+        }
+        await this.submitBreachEnd(riot.id, riot.scp || '', 'Class-D Riot Terminated', 'Class-D riot ended');
     },
 
     async submitBroadcast() {
@@ -2678,6 +2689,501 @@ const OpsConsole = {
             Modal.close('package-import');
             await Views.showDashboard();
         } catch { /* toast already shown */ }
+    }
+};
+
+const PhoneDashboard = {
+    config: { version: 1, tiles: [] },
+    savedConfig: { version: 1, tiles: [] },
+    actions: {},
+    grid: { columns: 4, rows: 4 },
+    maxTiles: 12,
+    editing: false,
+    editingId: null,
+    saveQueue: Promise.resolve(),
+    saveRevision: 0,
+    drag: null,
+    suppressClick: false,
+    sizes: {
+        small: { columns: 1, rows: 1 },
+        wide: { columns: 2, rows: 1 },
+        tall: { columns: 1, rows: 2 },
+        large: { columns: 2, rows: 2 }
+    },
+
+    async enter() {
+        this.saveRevision++;
+        this.editing = false;
+        this.editingId = null;
+        const result = await Api.getMobileDashboard();
+        this.actions = result.actions || {};
+        this.grid = result.grid || this.grid;
+        this.maxTiles = result.maxTiles ?? this.maxTiles;
+        this.config = result.config || { version: 1, tiles: [] };
+        this.savedConfig = JSON.parse(JSON.stringify(this.config));
+        this.render();
+    },
+
+    _canPlace(tile, x, y, size, tiles = this.config.tiles) {
+        const dimensions = this.sizes[size];
+        if (!dimensions || !Number.isInteger(x) || !Number.isInteger(y) ||
+            x < 0 || y < 0 || x + dimensions.columns > this.grid.columns ||
+            y + dimensions.rows > this.grid.rows) return false;
+        const occupied = new Set();
+        for (const other of tiles) {
+            if (other.id === tile.id) continue;
+            const span = this.sizes[other.size];
+            if (!span) return false;
+            for (let row = other.y; row < other.y + span.rows; row++) {
+                for (let column = other.x; column < other.x + span.columns; column++) {
+                    occupied.add(`${column}:${row}`);
+                }
+            }
+        }
+        for (let row = y; row < y + dimensions.rows; row++) {
+            for (let column = x; column < x + dimensions.columns; column++) {
+                if (occupied.has(`${column}:${row}`)) return false;
+            }
+        }
+        return true;
+    },
+
+    _findPosition(size, tiles = this.config.tiles) {
+        const candidate = { id: '__new-tile__' };
+        const dimensions = this.sizes[size];
+        if (!dimensions) return null;
+        for (let y = 0; y <= this.grid.rows - dimensions.rows; y++) {
+            for (let x = 0; x <= this.grid.columns - dimensions.columns; x++) {
+                if (this._canPlace(candidate, x, y, size, tiles)) return { x, y };
+            }
+        }
+        return null;
+    },
+
+    _clampPosition(tile, x, y) {
+        const dimensions = this.sizes[tile.size];
+        if (!dimensions) return null;
+        return {
+            x: Math.max(0, Math.min(this.grid.columns - dimensions.columns, x)),
+            y: Math.max(0, Math.min(this.grid.rows - dimensions.rows, y))
+        };
+    },
+
+    _permission(action) {
+        return this.actions[action]?.permission;
+    },
+
+    _tileColor(tile) {
+        if (['alarm', 'threat', 'cdc'].includes(tile.action)) {
+            const tone = ALERT_TONE[tile.args?.value];
+            const colors = {
+                none: '--muted-tone',
+                cd: '--cd',
+                ci: '--clear',
+                breach: '--signal',
+                lockdown: '--access',
+                low: '--clear',
+                medium: '--caution',
+                high: '--signal'
+            };
+            if (colors[tone]) return `var(${colors[tone]})`;
+        }
+        if (tile.action === 'warhead') return NUKE_KEYS[tile.args?.key]?.tone || 'var(--caution)';
+        const colors = {
+            breach: 'var(--signal)',
+            cdcRiot: 'var(--caution)',
+            cdcRiotEnd: 'var(--caution)',
+            broadcast: 'var(--access)'
+        };
+        return colors[tile.action] || 'var(--access)';
+    },
+
+    _tileIcon(tile) {
+        const icons = {
+            alarm: 'bell',
+            threat: 'activity',
+            cdc: 'shield',
+            breach: 'alert-triangle',
+            cdcRiot: 'activity',
+            cdcRiotEnd: 'activity',
+            warhead: 'warhead',
+            broadcast: 'radio'
+        };
+        return icons[tile.action] || 'bell';
+    },
+
+    _tileSubtext(tile) {
+        const args = tile.args || {};
+        if (tile.action === 'alarm' || tile.action === 'threat' || tile.action === 'cdc') return args.value || '';
+        if (tile.action === 'breach') return `SCP-${args.scp || '—'}`;
+        if (tile.action === 'warhead') return String(args.key || '').replaceAll('_', ' ');
+        if (tile.action === 'broadcast') {
+            const message = (args.message || '').trim();
+            return message ? `${message.slice(0, 32)}${message.length > 32 ? '…' : ''}` : 'Broadcast ready';
+        }
+        if (tile.action === 'cdcRiot') return 'Class-D riot';
+        if (tile.action === 'cdcRiotEnd') return 'End Class-D riot';
+        return this.actions[tile.action]?.label || '';
+    },
+
+    render() {
+        const board = document.getElementById('phoneDashboardGrid');
+        if (!board) return;
+        const tiles = [...this.config.tiles].sort((a, b) => a.y - b.y || a.x - b.x || a.id.localeCompare(b.id));
+        board.style.setProperty('--phone-dashboard-columns', this.grid.columns);
+        board.style.setProperty('--phone-dashboard-rows', this.grid.rows);
+        board.classList.toggle('is-editing', this.editing);
+        const activeRiot = OpsConsole.getActiveBreaches().some(event => event.type === 'CDC_RIOT');
+        board.innerHTML = tiles.map(tile => {
+            const action = this.actions[tile.action];
+            if (!action || !this.sizes[tile.size]) return '';
+            const span = this.sizes[tile.size];
+            const permitted = Session.can(action.permission);
+            const riotUnavailable = tile.action === 'cdcRiotEnd' && !activeRiot && !this.editing;
+            const subtitle = this._tileSubtext(tile);
+            const title = action.label;
+            const id = escHtml(tile.id);
+            const icon = this._tileIcon(tile);
+            const detail = escHtml(subtitle);
+            const filled = ['alarm', 'threat', 'cdc'].includes(tile.action);
+            const runLabel = tile.action === 'cdcRiotEnd'
+                ? `End Class-D riot${riotUnavailable ? ': no active riot' : ''}`
+                : `Run ${title}: ${subtitle}`;
+            const placement = this.editing
+                ? `grid-column:${tile.x + 1}/span ${span.columns};grid-row:${tile.y + 1}/span ${span.rows}`
+                : `grid-column:span ${span.columns};grid-row:span ${span.rows}`;
+            const tileButton = this.editing
+                ? `<button type="button" class="phone-tile__arrange" data-action="phone-edit-tile" data-tile-id="${id}" data-phone-handle="${id}" aria-label="Edit or move ${escHtml(title)}: ${detail} with arrow keys or touch and hold">
+                    <svg class="icon phone-tile__icon" aria-hidden="true"><use href="#icon-${icon}"></use></svg>
+                    <span class="phone-tile__value">${detail}</span>
+                  </button>`
+                : `<button type="button" class="phone-tile__run" data-action="phone-run-tile" data-tile-id="${id}" aria-label="${escHtml(runLabel)}" ${permitted && !riotUnavailable ? '' : 'disabled'}>
+                    <svg class="icon phone-tile__icon" aria-hidden="true"><use href="#icon-${icon}"></use></svg>
+                    <span class="phone-tile__value">${detail}</span>
+                    ${permitted ? '' : '<span class="phone-tile__lock">Permission required</span>'}
+                  </button>`;
+            return `<article class="phone-tile${filled ? ' is-filled' : ' is-outlined'}${this.editing ? ' is-editing' : ''}${permitted ? '' : ' is-locked'}${riotUnavailable ? ' is-inactive' : ''}"
+                data-phone-tile="${id}" style="--tile-accent:${this._tileColor(tile)};${placement}">
+              ${tileButton}
+              ${riotUnavailable ? '<span class="phone-tile__lock-icon" aria-hidden="true"><svg class="icon"><use href="#icon-lock"></use></svg></span>' : ''}
+            </article>`;
+        }).join('');
+        document.getElementById('phoneDashboardEdit').textContent = this.editing ? 'Done' : 'Arrange';
+        document.getElementById('phoneDashboardGrid').setAttribute('aria-label',
+            this.editing ? 'Quick actions. Arrange mode enabled.' : 'Quick actions');
+        document.getElementById('phoneDashboardEmpty').classList.toggle('hidden', tiles.length > 0);
+    },
+
+    _announce(message) {
+        const region = document.getElementById('phoneDashboardLive');
+        if (region) region.textContent = message;
+    },
+
+    async _persist(next, message = 'Dashboard saved.') {
+        const sorted = [...next.tiles].sort((a, b) => a.y - b.y || a.x - b.x || a.id.localeCompare(b.id));
+        const snapshot = { version: 1, tiles: sorted };
+        const revision = ++this.saveRevision;
+        const sessionToken = Session.token;
+        this.config = snapshot;
+        this.render();
+        this._announce('Saving dashboard.');
+        this.saveQueue = this.saveQueue.catch(() => {}).then(async () => {
+            if (Session.token !== sessionToken) {
+                throw new Error('Your session changed before the dashboard was saved. Please try again.');
+            }
+            const result = await Api.saveMobileDashboard(snapshot);
+            this.savedConfig = JSON.parse(JSON.stringify(result.config));
+        });
+        try {
+            await this.saveQueue;
+            this._announce(message);
+        } catch (error) {
+            if (revision === this.saveRevision) {
+                this.config = JSON.parse(JSON.stringify(this.savedConfig));
+                this.render();
+            }
+            this._announce('Dashboard was not saved.');
+            Toast.show(error.message || 'Could not save phone dashboard.', 'error');
+        }
+    },
+
+    toggleEditing() {
+        this.editing = !this.editing;
+        this.render();
+        this._announce(this.editing ? 'Arrange mode enabled.' : 'Arrange mode disabled.');
+    },
+
+    _availableActions(selected) {
+        return Object.entries(this.actions).filter(([key, action]) =>
+            Session.can(action.permission) || key === selected
+        );
+    },
+
+    openEditor(tileId = null) {
+        const tile = this.config.tiles.find(item => item.id === tileId);
+        if (!tile && this.config.tiles.length >= this.maxTiles) {
+            Toast.show(`A phone dashboard can contain at most ${this.maxTiles} tile${this.maxTiles === 1 ? '' : 's'}.`, 'warning');
+            return;
+        }
+        this.editingId = tile?.id || null;
+        const actionSelect = document.getElementById('phoneActionSelect');
+        const actionOptions = this._availableActions(tile?.action);
+        if (!actionOptions.length) {
+            this.editingId = null;
+            Toast.show('There are no quick actions available for your permissions.', 'warning');
+            return;
+        }
+        actionSelect.innerHTML = actionOptions.map(([key, action]) =>
+            `<option value="${escHtml(key)}"${key === (tile?.action || actionOptions[0]?.[0]) ? ' selected' : ''}>${escHtml(action.label)}</option>`
+        ).join('');
+        const sizeSelect = document.getElementById('phoneTileSize');
+        sizeSelect.value = tile?.size || 'small';
+        document.getElementById('phoneEditorTitle').textContent = tile ? 'Edit quick action' : 'Add quick action';
+        document.getElementById('phoneTileDelete').classList.toggle('hidden', !tile);
+        document.getElementById('phoneTileMoveControls').classList.toggle('hidden', !tile);
+        this.renderEditorArgument(actionSelect.value, tile?.args || {});
+        const editor = document.getElementById('phoneActionEditor');
+        if (!editor.open) editor.showModal();
+        actionSelect.focus();
+    },
+
+    renderEditorArgument(actionKey, currentArgs = {}) {
+        const host = document.getElementById('phoneArgumentField');
+        const argument = this.actions[actionKey]?.argument;
+        if (!argument) {
+            host.innerHTML = '<p class="phone-editor__hint">This quick action does not need arguments.</p>';
+            return;
+        }
+        let control;
+        if (argument.type === 'select') {
+            control = `<select id="phoneTileArgument" required>${argument.options.map(value =>
+                `<option value="${escHtml(value)}"${value === currentArgs[argument.name] ? ' selected' : ''}>${escHtml(value.replaceAll('_', ' '))}</option>`
+            ).join('')}</select>`;
+        } else if (argument.type === 'scp') {
+            const scps = Object.keys(S.scps).sort((a, b) => Number(a) - Number(b));
+            const options = scps.map(num =>
+                `<option value="${escHtml(num)}"${num === currentArgs.scp ? ' selected' : ''}>SCP-${escHtml(num)} — ${escHtml(S.scps[num]?.name || '')}</option>`
+            ).join('');
+            control = `<select id="phoneTileArgument" required><option value="">Choose an SCP</option>${options}</select>`;
+        } else {
+            control = `<textarea id="phoneTileArgument" rows="3" maxlength="${argument.maxLength}" required>${escHtml(currentArgs[argument.name] || '')}</textarea>`;
+        }
+        host.innerHTML = `<label class="phone-editor__field"><span>${escHtml(argument.label)}</span>${control}</label>`;
+    },
+
+    closeEditor() {
+        const editor = document.getElementById('phoneActionEditor');
+        if (editor.open) editor.close();
+        this.editingId = null;
+    },
+
+    async saveEditor() {
+        const action = document.getElementById('phoneActionSelect').value;
+        const definition = this.actions[action];
+        if (!definition || !Session.can(definition.permission)) {
+            Toast.show('You do not have permission for this quick action.', 'error');
+            return;
+        }
+        const size = document.getElementById('phoneTileSize').value;
+        if (!this.sizes[size]) return;
+        const args = {};
+        if (definition.argument) {
+            const input = document.getElementById('phoneTileArgument');
+            if (!input?.value) {
+                Toast.show(`Choose ${definition.argument.label.toLowerCase()}.`, 'error');
+                input?.focus();
+                return;
+            }
+            args[definition.argument.name] = input.value;
+        }
+
+        const existing = this.config.tiles.find(tile => tile.id === this.editingId);
+        if (!existing && this.config.tiles.length >= this.maxTiles) {
+            Toast.show(`A phone dashboard can contain at most ${this.maxTiles} tile${this.maxTiles === 1 ? '' : 's'}.`, 'warning');
+            return;
+        }
+        const tile = existing
+            ? { ...existing, action, args, size }
+            : { id: `phone-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, action, args, size, x: -1, y: -1 };
+        let x = tile.x, y = tile.y;
+        if (existing && !this._canPlace(tile, x, y, size)) {
+            Toast.show('That size would overlap or extend beyond the grid.', 'error');
+            return;
+        }
+        if (!existing) {
+            const position = this._findPosition(size);
+            if (!position) {
+                Toast.show('There is not enough room for that tile size.', 'error');
+                return;
+            }
+            ({ x, y } = position);
+        }
+        const placed = { ...tile, x, y };
+        const tiles = existing
+            ? this.config.tiles.map(item => item.id === existing.id ? placed : item)
+            : [...this.config.tiles, placed];
+        this.closeEditor();
+        await this._persist({ version: 1, tiles }, `${definition.label} saved.`);
+    },
+
+    async deleteEditorTile() {
+        const tile = this.config.tiles.find(item => item.id === this.editingId);
+        if (!tile) return this.closeEditor();
+        const tiles = this.config.tiles.filter(item => item.id !== tile.id);
+        this.closeEditor();
+        await this._persist({ version: 1, tiles }, `${this.actions[tile.action]?.label || 'Quick action'} removed.`);
+    },
+
+    async moveEditorTile(dx, dy) {
+        const tile = this.config.tiles.find(item => item.id === this.editingId);
+        if (!tile) return;
+        await this._shift(tile, dx, dy, 'Moved with position controls.');
+    },
+
+    async _shift(tile, dx, dy, message) {
+        const position = this._clampPosition(tile, tile.x + dx, tile.y + dy);
+        const { x, y } = position;
+        if (x === tile.x && y === tile.y) {
+            this._announce('Tile is already at the grid edge.');
+            return;
+        }
+        if (!this._canPlace(tile, x, y, tile.size)) {
+            this._announce('That position is outside the grid or occupied.');
+            return;
+        }
+        await this._persist({
+            version: 1,
+            tiles: this.config.tiles.map(item => item.id === tile.id ? { ...item, x, y } : item)
+        }, message);
+        const handle = [...document.querySelectorAll('[data-phone-handle]')].find(item => item.dataset.phoneHandle === tile.id);
+        handle?.focus();
+    },
+
+    async runTile(tileId) {
+        const tile = this.config.tiles.find(item => item.id === tileId);
+        if (!tile) return;
+        const permission = this._permission(tile.action);
+        if (!permission || !Session.can(permission)) {
+            Toast.show(`Missing permission: ${permission || 'quick action'}`, 'error');
+            return;
+        }
+        switch (tile.action) {
+            case 'alarm': await OpsConsole.submitAlarm(tile.args.value); break;
+            case 'threat': await OpsConsole.submitThreat(tile.args.value); break;
+            case 'cdc': await OpsConsole.submitCdc(tile.args.value); break;
+            case 'breach':
+                OpsConsole.breachSelectedScp = tile.args.scp;
+                await OpsConsole.submitBreach();
+                break;
+            case 'cdcRiot': await OpsConsole.submitCdcRiot(); break;
+            case 'cdcRiotEnd': await OpsConsole.submitCdcRiotEnd(); break;
+            case 'warhead': await OpsConsole.submitNuke(tile.args.key); break;
+            case 'broadcast':
+                document.getElementById('fBroadcastContent').value = tile.args.message;
+                await OpsConsole.submitBroadcast();
+                break;
+        }
+    },
+
+    _cellAt(pointerX, pointerY, drag) {
+        const board = document.getElementById('phoneDashboardGrid');
+        const rect = board.getBoundingClientRect();
+        const gap = parseFloat(getComputedStyle(board).columnGap) || 0;
+        const rowGap = parseFloat(getComputedStyle(board).rowGap) || gap;
+        const cellWidth = (rect.width - gap * (this.grid.columns - 1)) / this.grid.columns;
+        const cellHeight = (rect.height - rowGap * (this.grid.rows - 1)) / this.grid.rows;
+        const localX = (pointerX - rect.left) / (cellWidth + gap) - drag.grabX;
+        const localY = (pointerY - rect.top) / (cellHeight + rowGap) - drag.grabY;
+        return { x: Math.floor(localX + 0.5), y: Math.floor(localY + 0.5) };
+    },
+
+    _pointerDown(event) {
+        const handle = event.target.closest('[data-phone-handle]');
+        if (!handle || !this.editing || event.isPrimary === false || event.button !== 0 || this.drag) return;
+        const tile = this.config.tiles.find(item => item.id === handle.dataset.phoneHandle);
+        const element = handle.closest('.phone-tile');
+        if (!tile || !element) return;
+        const rect = element.getBoundingClientRect();
+        this.drag = {
+            id: tile.id, handle, element, pointerId: event.pointerId,
+            startX: event.clientX, startY: event.clientY,
+            grabX: Math.max(0, Math.min(this.sizes[tile.size].columns - 0.01, (event.clientX - rect.left) / rect.width * this.sizes[tile.size].columns)),
+            grabY: Math.max(0, Math.min(this.sizes[tile.size].rows - 0.01, (event.clientY - rect.top) / rect.height * this.sizes[tile.size].rows)),
+            started: false, moved: false, timer: null
+        };
+        this.drag.timer = setTimeout(() => {
+            if (!this.drag || this.drag.handle !== handle) return;
+            this.drag.started = true;
+            handle.classList.add('is-dragging');
+            this.drag.element.classList.add('is-dragging');
+            try { handle.setPointerCapture(event.pointerId); } catch { this._cancelDrag(); }
+        }, 420);
+    },
+
+    _pointerMove(event) {
+        const drag = this.drag;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+        if (!drag.started) {
+            if (distance > 8) {
+                clearTimeout(drag.timer);
+                this.drag = null;
+            }
+            return;
+        }
+        if (distance > 4) drag.moved = true;
+        if (!drag.moved) return;
+        const x = event.clientX - drag.startX;
+        const y = event.clientY - drag.startY;
+        drag.element.style.transform = `translate(${x}px, ${y}px)`;
+    },
+
+    async _pointerUp(event) {
+        const drag = this.drag;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        clearTimeout(drag.timer);
+        this.drag = null;
+        drag.handle.classList.remove('is-dragging');
+        drag.element.classList.remove('is-dragging');
+        if (drag.started && drag.moved) {
+            this.suppressClick = true;
+            setTimeout(() => { this.suppressClick = false; }, 0);
+            const tile = this.config.tiles.find(item => item.id === drag.id);
+            const snapped = tile ? this._cellAt(event.clientX, event.clientY, drag) : null;
+            const position = snapped && tile ? this._clampPosition(tile, snapped.x, snapped.y) : null;
+            if (tile && position && this._canPlace(tile, position.x, position.y, tile.size)) {
+                await this._persist({
+                    version: 1,
+                    tiles: this.config.tiles.map(item => item.id === tile.id ? { ...item, ...position } : item)
+                }, `${this.actions[tile.action]?.label || 'Quick action'} moved.`);
+            } else if (drag.moved) {
+                this._announce('That position is outside the grid or occupied.');
+                drag.element.style.transform = '';
+            }
+        }
+        if (drag.handle.hasPointerCapture?.(event.pointerId)) {
+            try { drag.handle.releasePointerCapture(event.pointerId); } catch { /* capture may already be lost */ }
+        }
+    },
+
+    _cancelDrag() {
+        if (!this.drag) return;
+        clearTimeout(this.drag.timer);
+        this.drag.handle.classList.remove('is-dragging');
+        this.drag.element.classList.remove('is-dragging');
+        this.drag.element.style.transform = '';
+        this.drag = null;
+    },
+
+    _keyMove(event) {
+        const handle = event.target.closest('[data-phone-handle]');
+        if (!handle || !this.editing) return;
+        const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+        const direction = directions[event.key];
+        if (!direction) return;
+        event.preventDefault();
+        const tile = this.config.tiles.find(item => item.id === handle.dataset.phoneHandle);
+        if (tile) this._shift(tile, direction[0], direction[1], `${this.actions[tile.action]?.label || 'Quick action'} moved.`);
     }
 };
 
@@ -2875,12 +3381,14 @@ const RealtimeFeed = {
         StatusStrip.syncAll();
         if (!this._isSelf(ev)) Toast.show(`Facility event received: ${ev.type}`, 'info');
         if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
+        if (document.getElementById('view-phone-dashboard')?.classList.contains('is-active')) PhoneDashboard.render();
     },
 
     _onEventDeleted({ id }) {
         S.events = S.events.filter(e => e.id !== id);
         StatusStrip.syncAll();
         if (document.getElementById('view-dashboard').classList.contains('is-active')) Dashboard.scheduleRender();
+        if (document.getElementById('view-phone-dashboard')?.classList.contains('is-active')) PhoneDashboard.render();
     }
 };
 
@@ -3099,6 +3607,11 @@ const Views = {
         this._activate('view-admin');
     },
 
+    showFullDashboard() {
+        Dashboard.render();
+        this._activate('view-dashboard');
+    },
+
     async showDashboard() {
         Timer.reset();
         Drawer.close();
@@ -3106,8 +3619,23 @@ const Views = {
         catch { Toast.show(I18n.t('toasts.server_error'), 'error'); }
         applySettings();
         StatusStrip.syncAll();
-        Dashboard.render();
-        this._activate('view-dashboard');
+        if (window.matchMedia('(max-width: 720px)').matches) {
+            document.getElementById('phoneDashboardUser').textContent = Session.name || Session.username || '';
+            document.getElementById('phoneDashboardName').textContent = Session.name || Session.username || '';
+            try {
+                await PhoneDashboard.enter();
+            } catch (error) {
+                if (!Session.isActive()) return;
+                PhoneDashboard.config = { version: 1, tiles: [] };
+                PhoneDashboard.actions = {};
+                PhoneDashboard.render();
+                Toast.show(error.message || 'Could not load phone dashboard.', 'error');
+            }
+            this._activate('view-phone-dashboard');
+        } else {
+            Dashboard.render();
+            this._activate('view-dashboard');
+        }
     },
 
     async showBroadcast() {
@@ -3166,6 +3694,7 @@ const Views = {
     _activate(id) {
         document.querySelectorAll('.view').forEach(v => v.classList.remove('is-active'));
         document.getElementById(id).classList.add('is-active');
+        document.body.classList.toggle('phone-dashboard-active', id === 'view-phone-dashboard');
         window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 };
@@ -3176,6 +3705,21 @@ const Views = {
 function handleAction(action, el) {
     const d = el.dataset;
     switch (action) {
+        case 'phone-toggle-edit': PhoneDashboard.toggleEditing(); break;
+        case 'phone-add-tile': PhoneDashboard.openEditor(); break;
+        case 'phone-show-logs': Views.showFullDashboard(); break;
+        case 'phone-show-quick': Views.showDashboard(); break;
+        case 'phone-edit-tile':
+            if (PhoneDashboard.suppressClick) { PhoneDashboard.suppressClick = false; break; }
+            PhoneDashboard.openEditor(d.tileId);
+            break;
+        case 'phone-run-tile': PhoneDashboard.runTile(d.tileId); break;
+        case 'phone-close-editor': PhoneDashboard.closeEditor(); break;
+        case 'phone-save-tile': PhoneDashboard.saveEditor(); break;
+        case 'phone-delete-tile': PhoneDashboard.deleteEditorTile(); break;
+        case 'phone-move-editor':
+            PhoneDashboard.moveEditorTile(parseInt(d.dx, 10), parseInt(d.dy, 10));
+            break;
         case 'new-log': Views.showCreate(); break;
         case 'go-dashboard': Views.showDashboard(); break;
         case 'toggle-drawer': Drawer.toggle(); break;
@@ -3367,6 +3911,25 @@ function wireStaticListeners() {
         handleAction(el.dataset.action, el);
     });
 
+    const phoneBoard = document.getElementById('phoneDashboardGrid');
+    phoneBoard.addEventListener('pointerdown', e => PhoneDashboard._pointerDown(e));
+    phoneBoard.addEventListener('pointermove', e => PhoneDashboard._pointerMove(e));
+    phoneBoard.addEventListener('pointerup', e => PhoneDashboard._pointerUp(e));
+    phoneBoard.addEventListener('pointercancel', () => PhoneDashboard._cancelDrag());
+    phoneBoard.addEventListener('lostpointercapture', () => PhoneDashboard._cancelDrag());
+    phoneBoard.addEventListener('keydown', e => PhoneDashboard._keyMove(e));
+    document.getElementById('phoneActionSelect').addEventListener('change', e => {
+        PhoneDashboard.renderEditorArgument(e.target.value);
+    });
+    const phoneEditor = document.getElementById('phoneActionEditor');
+    phoneEditor.addEventListener('cancel', e => {
+        e.preventDefault();
+        PhoneDashboard.closeEditor();
+    });
+    phoneEditor.addEventListener('click', e => {
+        if (e.target === phoneEditor) PhoneDashboard.closeEditor();
+    });
+
     // Backdrop clicks close their modal / the drawer
     document.querySelectorAll('.modal-layer').forEach(layer => {
         layer.addEventListener('click', e => { if (e.target === layer) Modal.closeTop(); });
@@ -3398,7 +3961,17 @@ function wireStaticListeners() {
     // A fixed-position dropdown must close (rather than go stale) on
     // scroll/resize, since its coordinates were computed once on open.
     window.addEventListener('scroll', () => ScpPicker.closeAll(), true);
-    window.addEventListener('resize', () => ScpPicker.closeAll());
+    let phoneViewport = window.matchMedia('(max-width: 720px)').matches;
+    window.addEventListener('resize', () => {
+        ScpPicker.closeAll();
+        const isPhone = window.matchMedia('(max-width: 720px)').matches;
+        if (isPhone !== phoneViewport) {
+            phoneViewport = isPhone;
+            const dashboardActive = document.getElementById('view-dashboard').classList.contains('is-active') ||
+                document.getElementById('view-phone-dashboard').classList.contains('is-active');
+            if (Session.isActive() && dashboardActive) Views.showDashboard();
+        }
+    });
 
     // Manual timeline entry — Enter key
     document.getElementById('fManualEntry').addEventListener('keydown', e => {

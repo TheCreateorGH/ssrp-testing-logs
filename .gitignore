@@ -4,4 +4,5 @@ facility_logs
 data/*
 !data/scps.json
 !data/permissions_config.json
+!data/mobile_dashboard_config.json
 !data/streamdeck_tokens.json

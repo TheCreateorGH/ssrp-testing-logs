@@ -10,6 +10,8 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
 const SCPS_FILE = path.join(DATA_DIR, 'scps.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const MOBILE_DASHBOARDS_FILE = path.join(DATA_DIR, 'mobile_dashboards.json');
+const MOBILE_DASHBOARD_CONFIG_FILE = path.join(DATA_DIR, 'mobile_dashboard_config.json');
 const SYNC_STATE_FILE = path.join(DATA_DIR, 'sync_state.json');
 const CHANGE_HISTORY_FILE = path.join(DATA_DIR, 'change_history.jsonl');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
@@ -29,6 +31,8 @@ module.exports = {
     PUBLIC_DIR,
     SCPS_FILE,
     SETTINGS_FILE,
+    MOBILE_DASHBOARDS_FILE,
+    MOBILE_DASHBOARD_CONFIG_FILE,
     SYNC_STATE_FILE,
     CHANGE_HISTORY_FILE,
     SESSIONS_FILE,

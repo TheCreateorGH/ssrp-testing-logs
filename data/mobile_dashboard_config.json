@@ -1,0 +1,7 @@
+{
+  "grid": {
+    "columns": 5,
+    "rows": 4
+  },
+  "maxTiles": 20
+}

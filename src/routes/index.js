@@ -17,6 +17,7 @@ const controlRoutes = require('./control.routes');
 const syncRoutes = require('./sync.routes');
 const consoleRoutes = require('./console.routes');
 const packageRoutes = require('./package.routes');
+const mobileDashboardRoutes = require('./mobile-dashboard.routes');
 const { verifyIdentity, requirePermission } = require('../middleware/permission.middleware');
 
 const router = Router();
@@ -44,6 +45,7 @@ router.use('/containment', verifyIdentity, containmentRoutes);
 router.use('/control', verifyIdentity, controlRoutes);
 router.use('/sync', verifyIdentity, syncRoutes);
 router.use('/packages', verifyIdentity, packageRoutes);
+router.use('/mobile-dashboard', verifyIdentity, mobileDashboardRoutes);
 router.use('/', verifyIdentity, consoleRoutes);
 
 module.exports = router;

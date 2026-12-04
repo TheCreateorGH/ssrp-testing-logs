@@ -570,9 +570,37 @@
       </select>
       <span class="spacer"></span>
       <span class="result-count" id="resultCount">0 entries</span>
+      <button type="button" class="phone-dashboard-switch" data-action="phone-show-quick">Quick actions</button>
     </div>
 
     <div class="grid" id="logGrid"></div>
+  </section>
+
+  <section class="view" id="view-phone-dashboard" aria-label="Phone quick actions">
+    <header class="phone-dashboard__header">
+      <div>
+        <h1>Quick actions</h1>
+        <p id="phoneDashboardUser"></p>
+      </div>
+      <div class="phone-dashboard__header-actions">
+        <button type="button" class="phone-dashboard__header-button" id="phoneDashboardEdit" data-action="phone-toggle-edit">Arrange</button>
+        <button type="button" class="phone-dashboard__header-button phone-dashboard__add" data-action="phone-add-tile" aria-label="Add quick action">+</button>
+      </div>
+    </header>
+    <div class="phone-dashboard__board-wrap">
+      <div class="phone-dashboard__grid" id="phoneDashboardGrid" role="group" aria-label="Quick actions"></div>
+      <div class="phone-dashboard__empty" id="phoneDashboardEmpty">
+        <strong>No quick actions yet</strong>
+        <span>Add the controls you use most. Every tile runs one supported action.</span>
+        <button type="button" class="phone-dashboard__empty-button" data-action="phone-add-tile">Add first action</button>
+      </div>
+    </div>
+    <div class="phone-dashboard__footer">
+      <span>Signed in as <strong id="phoneDashboardName"></strong></span>
+      <button type="button" data-action="phone-show-logs">Logs</button>
+      <button type="button" data-action="logout">End session</button>
+    </div>
+    <div class="sr-only" id="phoneDashboardLive" aria-live="polite" aria-atomic="true"></div>
   </section>
 
   <!-- ─── Create / Edit form ────────────────────────────────────────────── -->
@@ -880,6 +908,44 @@
     </div>
   </div>
 </div>
+
+<dialog class="phone-editor" id="phoneActionEditor" aria-labelledby="phoneEditorTitle">
+  <div class="phone-editor__form">
+    <header class="phone-editor__header">
+      <h2 id="phoneEditorTitle">Add quick action</h2>
+      <button type="button" class="phone-editor__close" data-action="phone-close-editor" aria-label="Close">×</button>
+    </header>
+    <label class="phone-editor__field">
+      <span>Supported action</span>
+      <select id="phoneActionSelect" required></select>
+    </label>
+    <div id="phoneArgumentField"></div>
+    <label class="phone-editor__field">
+      <span>Tile size</span>
+      <select id="phoneTileSize">
+        <option value="small">Small · 1 × 1</option>
+        <option value="wide">Wide · 2 × 1</option>
+        <option value="tall">Tall · 1 × 2</option>
+        <option value="large">Large · 2 × 2</option>
+      </select>
+    </label>
+    <div class="phone-editor__move hidden" id="phoneTileMoveControls">
+      <span>Move one grid cell</span>
+      <div class="phone-editor__move-buttons">
+        <button type="button" data-action="phone-move-editor" data-dx="0" data-dy="-1" aria-label="Move up">↑</button>
+        <button type="button" data-action="phone-move-editor" data-dx="-1" data-dy="0" aria-label="Move left">←</button>
+        <button type="button" data-action="phone-move-editor" data-dx="1" data-dy="0" aria-label="Move right">→</button>
+        <button type="button" data-action="phone-move-editor" data-dx="0" data-dy="1" aria-label="Move down">↓</button>
+      </div>
+    </div>
+    <footer class="phone-editor__footer">
+      <button type="button" class="phone-editor__delete hidden" id="phoneTileDelete" data-action="phone-delete-tile">Remove tile</button>
+      <span class="spacer"></span>
+      <button type="button" class="phone-editor__cancel" data-action="phone-close-editor">Cancel</button>
+      <button type="button" class="phone-editor__save" data-action="phone-save-tile">Save</button>
+    </footer>
+  </div>
+</dialog>
 
 <script src="vendor/jspdf/jspdf.umd.min.js"></script>
 <script src="app.js"></script>
